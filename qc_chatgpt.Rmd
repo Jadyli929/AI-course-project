@@ -1,0 +1,393 @@
+---
+title: "qc_chatgpt"
+author: "Jady Li"
+date: "2026-03-12"
+output: html_document
+---
+```{r}
+library(shiny)
+library(tidyverse)
+library(DT)
+library(lubridate)
+
+############################
+# 1 Generate Synthetic EHR
+############################
+
+set.seed(123)
+
+n_patients <- 500
+max_visits <- 6
+
+patients <- tibble(
+  patient_id = 1:n_patients,
+  sex = sample(c("M","F"), n_patients, TRUE),
+  birth_year = sample(1940:2005, n_patients, TRUE)
+)
+
+ehr <- patients %>%
+  rowwise() %>%
+  do({
+
+    n_visits <- sample(1:max_visits,1)
+
+    visit_dates <- sort(sample(
+      seq.Date(as.Date("2018-01-01"),
+               as.Date("2024-01-01"),
+               by="day"),
+      n_visits
+    ))
+
+    tibble(
+      patient_id = .$patient_id,
+      visit_id = 1:n_visits,
+      visit_date = visit_dates,
+      sex = .$sex,
+      age = year(visit_dates) - .$birth_year,
+      height_cm = rnorm(n_visits,170,10),
+      weight_kg = rnorm(n_visits,75,15),
+      bmi = weight_kg/(height_cm/100)^2,
+      sbp = rnorm(n_visits,120,15),
+      dbp = rnorm(n_visits,75,10),
+      heart_rate = rnorm(n_visits,70,12),
+      glucose = rnorm(n_visits,100,25),
+      diagnosis = sample(c("I10","E11","J45","Z00"), n_visits, TRUE),
+      medication = sample(c("Metformin","Lisinopril","None"), n_visits, TRUE),
+      smoker = sample(c(0,1), n_visits, TRUE),
+      death = sample(c(0,1), n_visits, TRUE, prob=c(.95,.05))
+    )
+
+  }) %>%
+  ungroup()
+
+############################
+# 2 Inject Data Issues
+############################
+
+ehr_dirty <- ehr
+
+# Missing SBP
+idx <- sample(1:nrow(ehr_dirty),200)
+ehr_dirty$sbp[idx] <- NA
+
+# Range error
+idx <- sample(1:nrow(ehr_dirty),50)
+ehr_dirty$weight_kg[idx] <- runif(50,300,500)
+
+# Logical BP error
+idx <- sample(1:nrow(ehr_dirty),40)
+ehr_dirty$dbp[idx] <- ehr_dirty$sbp[idx] + 20
+
+# Coding error
+idx <- sample(1:nrow(ehr_dirty),30)
+ehr_dirty$sex[idx] <- "Unknown"
+
+# Duplicate rows
+dup_rows <- ehr_dirty %>% sample_n(30)
+ehr_dirty <- bind_rows(ehr_dirty,dup_rows)
+
+# Temporal error
+idx <- sample(1:nrow(ehr_dirty),20)
+ehr_dirty$visit_date[idx] <- as.Date("1900-01-01")
+
+############################
+# 3 QC Summary Function
+############################
+
+generate_qc_summary <- function(data){
+
+  n_total <- nrow(data)
+
+  missing_sbp <- sum(is.na(data$sbp))
+
+  weight_range <- sum(data$weight_kg < 30 |
+                        data$weight_kg > 250, na.rm=TRUE)
+
+  bp_logic <- sum(data$dbp > data$sbp, na.rm=TRUE)
+
+  bmi_calc <- data$weight_kg/(data$height_cm/100)^2
+
+  bmi_error <- sum(abs(data$bmi - bmi_calc) > 2, na.rm=TRUE)
+
+  duplicates <- sum(duplicated(data))
+
+  time_error <- sum(data$visit_date < as.Date("1935-01-01"))
+
+  tibble(
+
+    Check = c(
+      "Missing SBP",
+      "Weight Range Error",
+      "Blood Pressure Logical Error",
+      "BMI Inconsistency",
+      "Duplicate Records",
+      "Temporal Error"
+    ),
+
+    Description = c(
+      "SBP value missing",
+      "Weight outside physiologic range",
+      "Diastolic BP greater than systolic BP",
+      "BMI inconsistent with height and weight",
+      "Duplicate rows detected",
+      "Visit date before plausible birth period"
+    ),
+
+    Records_Checked = n_total,
+
+    Violations = c(
+      missing_sbp,
+      weight_range,
+      bp_logic,
+      bmi_error,
+      duplicates,
+      time_error
+    )
+
+  ) %>%
+
+    mutate(
+      Percent = round(100*Violations/Records_Checked,2),
+
+      Severity = case_when(
+        Percent > 5 ~ "High",
+        Percent > 1 ~ "Medium",
+        TRUE ~ "Low"
+      )
+    )
+}
+
+############################
+# 4 Shiny UI
+############################
+
+ui <- fluidPage(
+
+  titlePanel("Clinical Data Quality Dashboard"),
+
+  sidebarLayout(
+
+    sidebarPanel(
+
+      selectInput(
+        "var",
+        "Explore variable distribution",
+        choices = names(ehr_dirty)
+      ),
+
+      downloadButton(
+        "download_qc",
+        "Download QC Report"
+      )
+
+    ),
+
+    mainPanel(
+
+      tabsetPanel(
+
+        tabPanel(
+          "QC Summary",
+          DTOutput("qc_summary")
+        ),
+
+        tabPanel(
+          "Missing Data",
+          plotOutput("missing_plot"),
+          DTOutput("missing_table")
+        ),
+
+        tabPanel(
+          "Range Violations",
+          plotOutput("range_plot"),
+          DTOutput("range_table")
+        ),
+
+        tabPanel(
+          "Logical Errors",
+          DTOutput("logic_table")
+        ),
+
+        tabPanel(
+          "Duplicates",
+          DTOutput("dup_table")
+        ),
+
+        tabPanel(
+          "Distribution Explorer",
+          plotOutput("dist_plot")
+        )
+
+      )
+    )
+  )
+)
+
+############################
+# 5 Shiny Server
+############################
+
+server <- function(input, output) {
+
+  ################################
+  # QC Summary
+  ################################
+
+  output$qc_summary <- renderDT({
+
+    generate_qc_summary(ehr_dirty)
+
+  })
+
+  ################################
+  # Missingness
+  ################################
+
+  missing_tbl <- reactive({
+
+    ehr_dirty %>%
+      summarise(across(everything(),
+                       ~sum(is.na(.)))) %>%
+      pivot_longer(
+        everything(),
+        names_to="Variable",
+        values_to="Missing_Count"
+      )
+
+  })
+
+  output$missing_table <- renderDT({
+
+    missing_tbl()
+
+  })
+
+  output$missing_plot <- renderPlot({
+
+    missing_tbl() %>%
+      ggplot(aes(
+        reorder(Variable,Missing_Count),
+        Missing_Count
+      ))+
+      geom_bar(stat="identity")+
+      coord_flip()+
+      labs(
+        title="Missing Data by Variable",
+        x="Variable",
+        y="Missing Count"
+      )
+
+  })
+
+  ################################
+  # Range violations
+  ################################
+
+  range_data <- reactive({
+
+    ehr_dirty %>%
+      filter(weight_kg < 30 |
+               weight_kg > 250)
+
+  })
+
+  output$range_table <- renderDT({
+
+    range_data()
+
+  })
+
+  output$range_plot <- renderPlot({
+
+    ggplot(ehr_dirty,
+           aes(weight_kg))+
+      geom_histogram(bins=40)+
+      geom_vline(
+        xintercept=c(30,250),
+        color="red"
+      )+
+      labs(
+        title="Weight Range Check"
+      )
+
+  })
+
+  ################################
+  # BP logical errors
+  ################################
+
+  output$logic_table <- renderDT({
+
+    ehr_dirty %>%
+      filter(dbp > sbp) %>%
+      select(
+        patient_id,
+        visit_id,
+        sbp,
+        dbp
+      )
+
+  })
+
+  ################################
+  # Duplicates
+  ################################
+
+  output$dup_table <- renderDT({
+
+    ehr_dirty[duplicated(ehr_dirty),]
+
+  })
+
+  ################################
+  # Distribution explorer
+  ################################
+
+  output$dist_plot <- renderPlot({
+
+    ggplot(
+      ehr_dirty,
+      aes(.data[[input$var]])
+    )+
+      geom_histogram(bins=40)+
+      labs(
+        title=paste(
+          "Distribution of",
+          input$var
+        )
+      )
+
+  })
+
+  ################################
+  # Download QC report
+  ################################
+
+  output$download_qc <- downloadHandler(
+
+    filename=function(){
+      "QC_summary_report.csv"
+    },
+
+    content=function(file){
+
+      report <- generate_qc_summary(ehr_dirty)
+
+      write.csv(
+        report,
+        file,
+        row.names=FALSE
+      )
+
+    }
+  )
+
+}
+
+############################
+# 6 Run App
+############################
+shinyApp(ui, server)
+
+```
+

@@ -1,0 +1,400 @@
+---
+title: "qc_deepseek"
+author: "Jady Li"
+date: "2026-03-12"
+output: html_document
+---
+```{r}
+# =============================================================================
+# Synthetic EHR Dataset with Data Quality Issues & QC Dashboard
+# =============================================================================
+
+# Automatically install missing packages
+required_packages <- c("tidyverse", "lubridate", "DT", "plotly", "htmltools", "knitr", "htmlwidgets")
+for (pkg in required_packages) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg)
+    library(pkg, character.only = TRUE)
+  }
+}
+
+set.seed(123)  # for reproducibility
+
+# -----------------------------------------------------------------------------
+# 1. Generate synthetic EHR data with repeated visits
+# -----------------------------------------------------------------------------
+
+n_patients <- 200
+max_visits <- 8
+start_date <- as.Date("2020-01-01")
+end_date   <- as.Date("2022-12-31")
+
+patients <- tibble(
+  patient_id = sprintf("P%03d", 1:n_patients),
+  dob = sample(seq(as.Date("1940-01-01"), as.Date("2010-12-31"), by = "day"), n_patients),
+  gender = sample(c("M", "F"), n_patients, replace = TRUE, prob = c(0.48, 0.52))
+)
+
+# Generate visits
+visits <- patients %>%
+  mutate(
+    n_visits = sample(1:max_visits, n_patients, replace = TRUE),
+    visit_data = map2(patient_id, n_visits, function(pid, n) {
+      tibble(
+        patient_id = pid,
+        visit_id = paste(pid, str_pad(1:n, 2, pad = "0"), sep = "_"),
+        visit_date = sort(sample(seq(start_date, end_date, by = "day"), n, replace = FALSE))
+      )
+    })
+  ) %>%
+  select(visit_data) %>%
+  unnest(visit_data)
+
+# Add patient demographics and clinical variables
+ehr_data <- visits %>%
+  left_join(patients, by = "patient_id") %>%
+  mutate(
+    # Age at visit (years)
+    age = as.numeric(interval(dob, visit_date) / years(1)),
+    
+    # Clinical measurements (with some randomness)
+    systolic_bp = round(rnorm(n(), 120, 15)),
+    diastolic_bp = round(rnorm(n(), 80, 10)),
+    heart_rate = round(rnorm(n(), 75, 12)),
+    temperature = round(rnorm(n(), 36.6, 0.5), 1),
+    weight = round(rnorm(n(), ifelse(gender == "M", 80, 65), 10), 1),
+    height = round(rnorm(n(), ifelse(gender == "M", 175, 162), 8), 1),
+    
+    # Diagnosis codes (mixed ICD9/ICD10)
+    diagnosis_code = sample(
+      c("410", "411", "I21", "I20", "250", "E11", "401", "I10", "O34", "Z33"),
+      n(), replace = TRUE
+    ),
+    
+    # Medication
+    medication = sample(c("Aspirin", "Metformin", "Lisinopril", "Simvastatin", NA), n(), replace = TRUE),
+    
+    # Admission/discharge for inpatient visits (approx 30%)
+    admission_date = if_else(runif(n()) < 0.3, visit_date + days(0), as.Date(NA)),
+    discharge_date = if_else(!is.na(admission_date), 
+                             admission_date + days(sample(1:15, n(), replace = TRUE)), 
+                             as.Date(NA)),
+    
+    # Death date (for about 5% of patients)
+    death_date = if_else(runif(n()) < 0.05 & patient_id %in% sample(unique(patient_id), n_patients*0.05),
+                         visit_date + days(sample(30:365, n(), replace = TRUE)), 
+                         as.Date(NA))
+  ) %>%
+  select(-dob)
+
+# -----------------------------------------------------------------------------
+# 2. Inject known data quality issues (track each for later evaluation)
+# -----------------------------------------------------------------------------
+
+# Create a copy to preserve ground truth
+ehr_data_original <- ehr_data
+
+# We'll store injected issues in a list, then convert to a data frame
+injected_list <- list()
+
+# (a) Missingness: set 3% of selected variables to NA
+vars_missing <- c("systolic_bp", "diastolic_bp", "heart_rate", "temperature", "weight", "diagnosis_code")
+for (v in vars_missing) {
+  idx <- sample(1:nrow(ehr_data), size = round(0.03 * nrow(ehr_data)))
+  ehr_data[[v]][idx] <- NA
+  injected_list[[paste0("missing_", v)]] <- tibble(row = idx, issue = paste0("missing_", v))
+}
+
+# (b) Range errors
+# Systolic BP out of range (too high)
+idx_sbp <- sample(1:nrow(ehr_data), size = round(0.01 * nrow(ehr_data)))
+ehr_data$systolic_bp[idx_sbp] <- ehr_data$systolic_bp[idx_sbp] + 150
+injected_list[["range_systolic_bp_high"]] <- tibble(row = idx_sbp, issue = "range_systolic_bp_high")
+
+# Temperature out of range (too low)
+idx_temp <- sample(1:nrow(ehr_data), size = round(0.005 * nrow(ehr_data)))
+ehr_data$temperature[idx_temp] <- 30 + runif(length(idx_temp), -2, 0)
+injected_list[["range_temperature_low"]] <- tibble(row = idx_temp, issue = "range_temperature_low")
+
+# Age negative or > 120
+idx_age <- sample(1:nrow(ehr_data), size = round(0.005 * nrow(ehr_data)))
+ehr_data$age[idx_age] <- -5
+injected_list[["range_age_negative"]] <- tibble(row = idx_age, issue = "range_age_negative")
+
+# (c) Logical inconsistencies
+# Admission after discharge (only among rows with admission_date)
+adm_rows <- which(!is.na(ehr_data$admission_date))
+if (length(adm_rows) > 0) {
+  idx_adm <- sample(adm_rows, size = round(0.01 * length(adm_rows)))
+  ehr_data$discharge_date[idx_adm] <- ehr_data$admission_date[idx_adm] - days(1)
+  injected_list[["logical_admission_discharge"]] <- tibble(row = idx_adm, issue = "logical_admission_discharge")
+}
+
+# Male with pregnancy code (O34 or Z33)
+male_preg_rows <- which(ehr_data$gender == "M")
+if (length(male_preg_rows) > 0) {
+  idx_preg <- sample(male_preg_rows, size = min(round(0.5 * length(male_preg_rows)), 10))  # limit to 10 to avoid over-injecting
+  ehr_data$diagnosis_code[idx_preg] <- sample(c("O34", "Z33"), length(idx_preg), replace = TRUE)
+  injected_list[["logical_male_pregnancy"]] <- tibble(row = idx_preg, issue = "logical_male_pregnancy")
+}
+
+# Death date before visit date (among rows with death_date)
+death_rows <- which(!is.na(ehr_data$death_date))
+if (length(death_rows) > 0) {
+  idx_death <- sample(death_rows, size = round(0.1 * length(death_rows)))
+  ehr_data$death_date[idx_death] <- ehr_data$visit_date[idx_death] - days(sample(1:10, length(idx_death), replace = TRUE))
+  injected_list[["logical_death_before_visit"]] <- tibble(row = idx_death, issue = "logical_death_before_visit")
+}
+
+# (d) Duplicates
+# Exact duplicate rows
+dup_rows <- ehr_data[sample(1:nrow(ehr_data), 10), ]
+dup_start <- nrow(ehr_data) + 1
+ehr_data <- bind_rows(ehr_data, dup_rows)
+dup_end <- nrow(ehr_data)
+injected_list[["duplicate_rows"]] <- tibble(row = dup_start:dup_end, issue = "duplicate_rows")
+
+# Duplicate visit_id with different data (inconsistent)
+dup_visits <- ehr_data %>%
+  sample_n(5) %>%
+  mutate(systolic_bp = systolic_bp + 20)   # change a value
+dup2_start <- nrow(ehr_data) + 1
+ehr_data <- bind_rows(ehr_data, dup_visits)
+dup2_end <- nrow(ehr_data)
+injected_list[["duplicate_inconsistent"]] <- tibble(row = dup2_start:dup2_end, issue = "duplicate_inconsistent")
+
+# (e) Coding inconsistencies: weight unit (kg vs lbs)
+lbs_idx <- sample(1:nrow(ehr_data_original), size = round(0.02 * nrow(ehr_data_original)))
+ehr_data$weight[lbs_idx] <- ehr_data$weight[lbs_idx] * 2.20462
+injected_list[["coding_weight_unit"]] <- tibble(row = lbs_idx, issue = "coding_weight_unit")
+
+# Combine all injected issues into one ground truth data frame
+ground_truth <- bind_rows(injected_list) %>% distinct()
+
+# Add a row id for later matching
+ehr_data <- ehr_data %>% mutate(.row_id = row_number())
+
+# -----------------------------------------------------------------------------
+# 3. Codebook and rule extraction
+# -----------------------------------------------------------------------------
+
+codebook <- tribble(
+  ~variable,        ~type,      ~min,    ~max,     ~categories,                ~regex,                 ~logic,
+  "patient_id",      "character", NA,     NA,       NA,                          "^P[0-9]{3}$",           NA,
+  "visit_id",        "character", NA,     NA,       NA,                          "^P[0-9]{3}_[0-9]{2}$",  NA,
+  "visit_date",      "Date",      NA,     NA,       NA,                          NA,                       NA,
+  "gender",          "factor",    NA,     NA,       "M,F",                       NA,                       NA,
+  "age",             "numeric",   0,      120,      NA,                          NA,                       NA,
+  "systolic_bp",     "numeric",   70,     250,      NA,                          NA,                       NA,
+  "diastolic_bp",    "numeric",   40,     150,      NA,                          NA,                       NA,
+  "heart_rate",      "numeric",   30,     200,      NA,                          NA,                       NA,
+  "temperature",     "numeric",   32,     42,       NA,                          NA,                       NA,
+  "weight",          "numeric",   20,     250,      NA,                          NA,                       NA,
+  "height",          "numeric",   100,    220,      NA,                          NA,                       NA,
+  "diagnosis_code",  "character", NA,     NA,       NA,                          "^[A-Z0-9]+$",            NA,
+  "medication",      "character", NA,     NA,       "Aspirin,Metformin,Lisinopril,Simvastatin", NA,         NA,
+  "admission_date",  "Date",      NA,     NA,       NA,                          NA,                       "admission <= discharge",
+  "discharge_date",  "Date",      NA,     NA,       NA,                          NA,                       "admission <= discharge",
+  "death_date",      "Date",      NA,     NA,       NA,                          NA,                       "death >= visit_date"
+)
+
+extract_rules <- function(cb) {
+  rules <- list()
+  for (i in 1:nrow(cb)) {
+    v <- cb$variable[i]
+    if (!is.na(cb$min[i]) && !is.na(cb$max[i])) {
+      rules[[paste0("range_", v)]] <- list(
+        variable = v,
+        type = "range",
+        check = paste0(v, " >= ", cb$min[i], " & ", v, " <= ", cb$max[i]),
+        description = paste(v, "should be between", cb$min[i], "and", cb$max[i])
+      )
+    }
+    if (!is.na(cb$categories[i])) {
+      cats <- strsplit(cb$categories[i], ",")[[1]]
+      rules[[paste0("categorical_", v)]] <- list(
+        variable = v,
+        type = "categorical",
+        check = paste0(v, " %in% c('", paste(cats, collapse = "','"), "')"),
+        description = paste(v, "should be one of:", paste(cats, collapse = ", "))
+      )
+    }
+    if (!is.na(cb$regex[i])) {
+      rules[[paste0("regex_", v)]] <- list(
+        variable = v,
+        type = "regex",
+        check = paste0("grepl('", cb$regex[i], "', ", v, ")"),
+        description = paste(v, "should match pattern:", cb$regex[i])
+      )
+    }
+    if (!is.na(cb$logic[i])) {
+      if (cb$logic[i] == "admission <= discharge") {
+        rules[["logic_adm_disch"]] <- list(
+          variable = c("admission_date", "discharge_date"),
+          type = "logical",
+          check = "is.na(admission_date) | is.na(discharge_date) | admission_date <= discharge_date",
+          description = "Admission date must be <= discharge date"
+        )
+      }
+      if (cb$logic[i] == "death >= visit_date") {
+        rules[["logic_death_visit"]] <- list(
+          variable = c("death_date", "visit_date"),
+          type = "logical",
+          check = "is.na(death_date) | death_date >= visit_date",
+          description = "Death date must be >= visit date"
+        )
+      }
+    }
+  }
+  # Add custom rules not in codebook
+  rules[["logic_male_pregnancy"]] <- list(
+    variable = c("gender", "diagnosis_code"),
+    type = "logical",
+    check = "!(gender == 'M' & diagnosis_code %in% c('O34','Z33'))",
+    description = "Male patients should not have pregnancy-related diagnosis codes"
+  )
+  rules[["coding_weight_unit"]] <- list(
+    variable = "weight",
+    type = "coding",
+    check = "weight < 200",   # assume kg, so >200 may be lbs
+    description = "Weight >200 may indicate lbs instead of kg"
+  )
+  return(rules)
+}
+
+qc_rules <- extract_rules(codebook)
+
+# -----------------------------------------------------------------------------
+# 4. Generate QC check code and execute
+# -----------------------------------------------------------------------------
+
+apply_qc_checks <- function(data, rules) {
+  results <- list()
+  for (rule_name in names(rules)) {
+    rule <- rules[[rule_name]]
+    passed <- tryCatch({
+      with(data, eval(parse(text = rule$check)))
+    }, error = function(e) rep(FALSE, nrow(data)))
+    failures <- which(!passed)
+    # Prepare example rows
+    if (length(failures) > 0) {
+      cols <- unique(c("patient_id", "visit_id", rule$variable))
+      cols <- intersect(cols, names(data))
+      examples <- data[failures, cols, drop = FALSE] %>% head(3)
+    } else {
+      examples <- NULL
+    }
+    results[[rule_name]] <- list(
+      rule_name = rule_name,
+      description = rule$description,
+      n_fail = length(failures),
+      fail_rows = failures,
+      fail_examples = examples
+    )
+  }
+  return(results)
+}
+
+qc_results <- apply_qc_checks(ehr_data, qc_rules)
+
+# -----------------------------------------------------------------------------
+# 5. QC report summarization and performance evaluation
+# -----------------------------------------------------------------------------
+
+summary_df <- map_dfr(qc_results, function(res) {
+  tibble(
+    Rule = res$rule_name,
+    Description = res$description,
+    Failures = res$n_fail,
+    Example_Rows = if (res$n_fail > 0) {
+      paste(apply(res$fail_examples, 1, function(x) paste(na.omit(x), collapse = " | ")), collapse = "; ")
+    } else {
+      "None"
+    }
+  )
+}) %>% arrange(desc(Failures))
+
+# Merge detected issues with ground truth
+detected_issues <- map_dfr(names(qc_results), function(rn) {
+  rows <- qc_results[[rn]]$fail_rows
+  if (length(rows) > 0) {
+    tibble(row = rows, detected_rule = rn)
+  } else {
+    NULL
+  }
+})
+
+perf <- full_join(
+  ground_truth %>% mutate(injected = TRUE) %>% rename(injected_issue = issue),
+  detected_issues %>% mutate(detected = TRUE),
+  by = "row"
+) %>%
+  mutate(
+    injected = coalesce(injected, FALSE),
+    detected = coalesce(detected, FALSE)
+  )
+
+# Simple performance metrics: any detection on a row with any injection counts as TP
+tp <- sum(perf$injected & perf$detected)
+fp <- sum(!perf$injected & perf$detected)
+fn <- sum(perf$injected & !perf$detected)
+tn <- nrow(ehr_data) - tp - fp - fn
+
+sensitivity <- tp / (tp + fn)
+precision <- tp / (tp + fp)
+f1 <- ifelse(is.na(precision + sensitivity), NA, 2 * (precision * sensitivity) / (precision + sensitivity))
+
+perf_summary <- tibble(
+  Metric = c("True Positives", "False Positives", "False Negatives", "True Negatives", "Sensitivity", "Precision", "F1 Score"),
+  Value = c(tp, fp, fn, tn, round(sensitivity, 3), round(precision, 3), round(f1, 3))
+)
+
+# -----------------------------------------------------------------------------
+# 6. Create a final dashboard (HTML using htmltools and DT)
+# -----------------------------------------------------------------------------
+
+# Generate plots
+p1 <- ggplot(ehr_data, aes(x = systolic_bp)) +
+  geom_histogram(binwidth = 5, fill = "steelblue", color = "white") +
+  labs(title = "Systolic BP Distribution", x = "Systolic BP", y = "Count") +
+  theme_minimal()
+p1_ply <- ggplotly(p1)
+
+missing_counts <- ehr_data %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "missing") %>%
+  filter(missing > 0)
+p2 <- missing_counts %>%
+  ggplot(aes(x = reorder(variable, missing), y = missing)) +
+  geom_col(fill = "coral") +
+  coord_flip() +
+  labs(title = "Missing Values by Variable", x = "", y = "Count") +
+  theme_minimal()
+p2_ply <- ggplotly(p2)
+
+# Create widgets
+qc_datatable <- datatable(summary_df, options = list(pageLength = 10), rownames = FALSE)
+perf_table <- datatable(perf_summary, options = list(dom = 't'), rownames = FALSE)
+ehr_preview <- datatable(head(ehr_data, 20), options = list(scrollX = TRUE))
+
+# Build browsable HTML
+dashboard_html <- browsable(
+  tagList(
+    h1("EHR Data Quality Dashboard", style = "font-family: Arial;"),
+    h2("Summary of QC Checks"),
+    qc_datatable,
+    h2("Performance Evaluation (vs Injected Issues)"),
+    perf_table,
+    h2("Data Visualizations"),
+    div(p1_ply, style = "width: 100%;"),
+    div(p2_ply, style = "width: 100%;"),
+    h2("Data Preview (first 20 rows)"),
+    ehr_preview
+  )
+)
+
+# Print dashboard (works in console and R Markdown with results='asis')
+print(dashboard_html)
+
+```
+

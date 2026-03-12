@@ -1,0 +1,61 @@
+---
+title: "qc_gemini"
+author: "Jady Li"
+date: "2026-03-12"
+output: html_document
+---
+
+```{r}
+# Load libraries
+if (!require("pacman")) install.packages("pacman")
+pacman::p_load(tidyverse, janitor, knitr)
+
+# 1. Rule Extraction (Codebook)
+codebook <- tibble::tribble(
+  ~variable, ~min, ~max, ~allowed,
+  "sbp",     70,   200,  NA,
+  "age",     0,    110,  NA,
+  "gender",  NA,   NA,   c("M", "F", "U")
+)
+
+# 2. Synthetic Data Generation with Injected Issues
+set.seed(123)
+n <- 150
+ehr_data <- tibble(
+  patient_id = rep(1:50, each = 3),
+  age        = sample(18:90, n, replace = TRUE),
+  gender     = sample(c("M", "F"), n, replace = TRUE),
+  sbp        = round(rnorm(n, 120, 15)),
+  visit_date = rep(seq(as.Date('2024-01-01'), by = "month", length.out = 3), 50)
+)
+
+# Injecting the "Bugs"
+ehr_data$sbp[10] <- 999             # Range Error
+ehr_data$sbp[seq(1, n, 15)] <- NA   # Missingness
+ehr_data$gender[20] <- "Male"       # Coding Error
+ehr_data$age[5] <- -5               # Logical Error
+ehr_data <- bind_rows(ehr_data, ehr_data[1:2, ]) # Duplicates
+
+# 3. QC Check Execution
+qc_summary <- ehr_data %>%
+  mutate(
+    is_missing = is.na(sbp),
+    is_out_range = sbp < codebook$min[1] | sbp > codebook$max[1],
+    is_bad_code = !(gender %in% codebook$allowed[[3]]),
+    is_logical_err = age < codebook$min[2],
+    is_duplicate = duplicated(.) | duplicated(., fromLast = TRUE)
+  ) %>%
+  summarise(
+    `Missing SBP` = sum(is_missing, na.rm = TRUE),
+    `Range Violations (SBP)` = sum(is_out_range, na.rm = TRUE),
+    `Coding Mismatches (Gender)` = sum(is_bad_code, na.rm = TRUE),
+    `Logical Errors (Age)` = sum(is_logical_err, na.rm = TRUE),
+    `Duplicate Records` = sum(is_duplicate, na.rm = TRUE)
+  ) %>%
+  pivot_longer(everything(), names_to = "Issue_Type", values_to = "Count")
+
+# 4. Print Summary Table
+print("--- DATA QUALITY SUMMARY REPORT ---")
+kable(qc_summary)
+```
+
